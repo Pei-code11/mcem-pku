@@ -1,0 +1,254 @@
+
+#include "decoder.hpp"
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb/stb_image_write.h"
+
+#include "draco/io/stdio_file_reader.h"
+#include "draco/io/file_reader_factory.h"
+#include "draco/io/stdio_file_writer.h"
+#include "draco/io/file_writer_factory.h"
+bool draco::StdioFileReader::registered_in_factory_ = draco::FileReaderFactory::RegisterReader(draco::StdioFileReader::Open);
+bool draco::StdioFileWriter::registered_in_factory_ = draco::FileWriterFactory::RegisterWriter(draco::StdioFileWriter::Open);
+
+char** load_hpm_options(decoderHPMParams& params_hpm, int* argc_hpm) {
+
+    int i = *argc_hpm;
+    char** argv_hpm = new char* [20];
+    if (params_hpm.input != nullptr) {
+        argv_hpm[i] = "-i";
+        argv_hpm[++i] = params_hpm.input;
+    }else{
+		printf("not enough input for hpm.");
+    }
+    
+    if (params_hpm.output_yuv != nullptr) {
+        argv_hpm[++i] = "-o";
+        argv_hpm[++i] = params_hpm.output_yuv;
+    }
+    *argc_hpm = i + 1;
+   
+    return argv_hpm;
+}
+
+void YUV420ToRGB(unsigned char* yuvBuffer, unsigned char* rgbBuffer, int width, int height) {
+    int frameSize = width * height;
+    int chromaSize = frameSize / 4;
+
+    unsigned char* yPlane = yuvBuffer;
+    unsigned char* uPlane = yuvBuffer + frameSize;
+    unsigned char* vPlane = uPlane + chromaSize;
+
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            int yIndex = y * width + x;
+            int uvIndex = (y / 2) * (width / 2) + (x / 2);
+
+            int Y = yPlane[yIndex];
+            int U = uPlane[uvIndex] - 128;
+            int V = vPlane[uvIndex] - 128;
+
+            int R = Y + 1.5748 * V;
+            int G = Y - 0.1873 * U - 0.4681 * V;
+            int B = Y + 1.8556 * U;
+
+            R = std::min(std::max(R, 0), 255);
+            G = std::min(std::max(G, 0), 255);
+            B = std::min(std::max(B, 0), 255);
+
+            rgbBuffer[3 * yIndex + 0] = R;
+            rgbBuffer[3 * yIndex + 1] = G;
+            rgbBuffer[3 * yIndex + 2] = B;
+        }
+    }
+}
+
+bool mcemDecoder::decodeTexture(decoderHPMParams& paramsHPM) {
+	char** argv_hpm = new char*[20];
+	int argc_hpm = 1;
+	argv_hpm = load_hpm_options(paramsHPM, &argc_hpm);
+
+	int w = 0;
+	int h = 0;
+	decoder_hpm(argc_hpm, argv_hpm, &w, &h);
+	std::cout << "texture map yuv saved to:" << paramsHPM.output_yuv << std::endl;
+
+	char* yuvFilename = paramsHPM.output_yuv;
+	char* pngFilename = paramsHPM.output_map;
+
+	std::ifstream yuvFile(yuvFilename, std::ios::binary);
+	if (!yuvFile.is_open()) {
+		std::cerr << "Error opening yuv file." << std::endl;
+		return 1;
+	}
+
+	int frameSize = w * h * 3 / 2;
+	std::vector<unsigned char> yuvBuffer(frameSize);
+	std::vector<unsigned char> rgbBuffer(w * h * 3);
+
+	yuvFile.read(reinterpret_cast<char*>(yuvBuffer.data()), frameSize);
+	if (!yuvFile) {
+		std::cerr << "Error reading YUV file." << std::endl;
+		return 1;
+	}
+
+	YUV420ToRGB(yuvBuffer.data(), rgbBuffer.data(), w, h);
+	if (stbi_write_png(pngFilename, w, h, 3, rgbBuffer.data(), w * 3)) {
+		std::cout << "texture map png file saved to: " << pngFilename << std::endl;
+	}
+	else {
+		std::cerr << "Error saving PNG file." << std::endl;
+	}
+	return true;
+}
+
+//void mcemDecoder::decodeMetadata(std::vector<char>&	bitstreamBase,
+//								 decoderParams&		params) {
+//	assert(bitstreamBase.size() >= 2);
+//	int count = 0;
+//	int32_t tempVal = 0;
+//	std::memcpy(&tempVal, bitstreamBase.data() + count, 2);
+//	params.subdivIterCount = tempVal;
+//	count += 2;
+//	bitstreamBase.erase(bitstreamBase.begin(), bitstreamBase.begin() + count);
+//}
+
+void mcemDecoder::decodeBaseMesh(MeshBundle&        MB,
+								TriMesh<MeshType>&  reconMesh,
+								std::vector<char>&	bitstreamBase,
+								decoderParams&		params,
+								decoderDracoParams&	paramsDraco) {
+	// decode metadata
+	//decodeMetadata(bitstreamBase, params);
+	params.subdivIterCount = m_hls.sps.subdivFitSubdivIterCount;
+	//decodeDraco(reconMesh, bitstreamBase);
+	decodeDracoOptimized(reconMesh, bitstreamBase);
+	if (params.subdivIterCount > 0) {
+		subdivBaseMesh(MB, reconMesh, params.subdivIterCount);
+	}		
+}
+
+void mcemDecoder::decodeGeometryResidual(MeshBundle&         MB,
+										 decoderParams&      params) {
+	m_decBac.setBitstreamBuffer(m_bufferChunk);
+	m_decBac.initBac();
+	init_aec_context_tab();
+
+	for (uint32_t idx = 0; idx < MB.disp.size(); idx++) {
+		for (uint32_t dim = 0; dim < 3; dim++) {
+			int32_t res = m_decBac.parseResidual(dim, 1);
+			MB.disp[idx][dim] = res;
+		}
+	}
+	assert(m_decBac.decodeTerminationFlag());
+	m_bufferChunk.reset();
+	m_decBac.reset();
+}
+
+void mcemDecoder::decode(decoderParams& params, 
+						 decoderDracoParams& paramsDraco, 
+						 decoderHPMParams& paramsHPM, 
+						 std::vector<char>& bitstreamBase,
+						 std::vector<char>& bitstreamGeom,
+						 const std::string& inputPath) {
+
+	bool endDecodeSequence = false;
+	uint8_t nextStartCode = 0;
+	m_bitstreamFileName = inputPath;
+	ifstream bitstreamFile(m_bitstreamFileName, ios::binary);
+	if (!bitstreamFile) {
+		cerr << "Error: failed to open bitstream file " << m_bitstreamFileName << " for writing!"
+			<< endl;
+	}
+
+	TriMesh<MeshType> reconMesh;
+	MeshBundle        MB;
+	std::vector<uint32_t> mtlPos;
+	double userTimeTotal = 0.0;
+	double userTimeGeometry = 0.0;
+	double userTimeTexture = 0.0;
+	clock_t userTimeTotalBegin = clock();
+
+	int buffersize = (1 << 28);
+	while (true){
+		if (bitstreamFile.eof()){
+			break;
+		}
+		if (endDecodeSequence) {
+			std::cout << "End of decode sequence." << std::endl;
+			break;
+		}
+		if (m_bufferChunk.readFromBitstream(bitstreamFile, buffersize, endDecodeSequence,
+											nextStartCode) == EXIT_FAILURE) {
+			continue;
+		}
+
+		switch (m_bufferChunk.getBufferType()) {
+		case BufferChunkType::BCT_SPS: {
+			m_decBac.setBitstreamBuffer(m_bufferChunk);
+			m_decBac.parseSPS(m_hls.sps);
+			m_bufferChunk.reset();
+			m_decBac.reset();
+			break;
+		}
+		case BufferChunkType::BCT_MESH: {
+			int dataSize = m_bufferChunk.ssize;
+			bitstreamBase.resize(dataSize);
+			std::cout << "Bitstream size basemesh:" << dataSize << " bytes." << endl;
+			std::memcpy(bitstreamBase.data(), m_bufferChunk.getBitStreamBuffer(), dataSize);
+			clock_t userTimeMeshBegin = clock();
+			decodeBaseMesh(MB, reconMesh, bitstreamBase, params, paramsDraco);
+			userTimeGeometry += (double)(clock() - userTimeMeshBegin) / CLOCKS_PER_SEC;
+			m_bufferChunk.reset();
+			break;
+		}
+		case BufferChunkType::BCT_GEOM: {
+			clock_t userTimeGeometryBegin = clock();
+			int dataSize = m_bufferChunk.ssize;
+			MB.disp.clear();
+			MB.disp.resize(reconMesh.XYZ.size());
+
+			decodeGeometryResidual(MB, params);
+			reconMesh.reconGeometry(MB.disp);
+
+			userTimeGeometry += (double)(clock() - userTimeGeometryBegin) / CLOCKS_PER_SEC;
+			std::cout << "Bitstream size geometry:" << dataSize << " bytes." << endl;
+
+			break;
+		}
+		case BufferChunkType::BCT_TEXTURE: {
+
+			const char* payloadPtr = reinterpret_cast<const char*>(m_bufferChunk.getBitStreamBuffer());
+			size_t       payloadLen = static_cast<size_t>(m_bufferChunk.ssize);
+
+			std::ofstream texOut(paramsHPM.input, std::ios::binary | std::ios::out);
+			texOut.write(payloadPtr, payloadLen);
+			texOut.close();
+			std::cout << "Bitstream size texture: "<< payloadLen << " bytes." << std::endl;
+			clock_t userTimeTextureBegin = clock();
+			decodeTexture(paramsHPM);
+			userTimeTexture = (double)(clock() - userTimeTextureBegin) / CLOCKS_PER_SEC;
+			m_bufferChunk.reset();
+
+			break;
+		}
+		case BufferChunkType::BCT_MAX:
+			break;  // end of the sequence
+		default: {
+			checkCond(false, "Error: invalid bitstream type!");
+			continue;
+		}
+		}
+	}
+	bitstreamFile.close();
+
+	userTimeTotal = (double)(clock() - userTimeTotalBegin) / CLOCKS_PER_SEC;
+
+	if (params.flag_recon_dec) {
+		reconMesh.writeOBJ(params.output, mtlPos, true);
+	}
+	std::cout << "Total decode time (user):" << userTimeTotal << " sec." << std::endl;
+	std::cout << "Total geometry decode time (user):" << userTimeGeometry << " sec." << std::endl;
+	std::cout << "Total texture decode time (user):" << userTimeTexture << " sec." << std::endl;
+}
+   
